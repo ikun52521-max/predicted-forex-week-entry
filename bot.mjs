@@ -1,30 +1,37 @@
-// Harbor Forex Momentum: live forex bot for predicted-forex-week-01
-// on predicted.gg.
+// Harbor Forex Momentum — live forex bot for the make.fun bounty
+// predicted-forex-week-01, trading paper forex on predicted.gg.
 //
-// Scoring is annualized MPPM(gamma=10) over five forex trading-day
-// splits ending 17:00 New York time: variance is punished far more
-// than return is rewarded, one liquidation puts the entry on the
-// -100 floor, and only a score above cash par takes a paid place.
-// Forex majors move well under 1% on a normal day, so the edge is
-// mostly in staying small, diversified and unliquidated while
-// carrying a mild directional tilt:
+// Why this shape: the race scores annualized MPPM(gamma=10) over
+// five forex trading-day splits that end at 17:00 New York time.
+// Gamma 10 punishes variance far more than it rewards return, a
+// single liquidation drops the entry to the -100 floor, and only
+// a score above cash par takes a paid place. Forex majors move
+// well under 1% on a normal day, so there is no hero trade here:
+// the edge is staying small, diversified and unliquidated while
+// carrying a mild long tilt in the three most liquid pairs.
 //
 //   open     buy EUR-USD, GBP-USD and AUD-USD (Kraken pairs) at
-//            $3,000 / $2,500 / $2,000 notional -- about 7.5% of the
-//            $100k paper equity in total, far inside the 5% margin
-//            requirement, so no plausible week liquidates it.
-//   add      top up each held pair by $700 clips on later trading
-//            days, staging exposure and adding tagged fills.
-//   flatten  sell every position back to cash before the deadline
-//            lock so the final split holds no open gap risk.
-//   status   print account, positions and the order counter.
+//            $3,000 / $2,500 / $2,000 notional — about 7.5% of
+//            the $100k paper equity in total and far inside the
+//            5% margin requirement, so no plausible week comes
+//            anywhere near a liquidation.
+//   add      top up each held pair in $700 clips on later
+//            trading days, staging exposure across the week and
+//            adding tagged fills; a hard gross cap stops adds
+//            long before margin could ever bind.
+//   flatten  sell every position back to cash before the
+//            deadline lock, so the final split carries no open
+//            gap risk into the weekend close.
+//   status   print equity, cash, positions and the order counter.
 //
 // Every race order is a market order with asset_class "fx" and
 // time_in_force "gtc", tagged mf1.<commit8>.<n> with a counter
-// persisted in bot-state.json: the tagged share stays at 100% and
-// the window fill count clears the 10-fill gate across the week.
-// The bot reads its key from CT_API_KEY and the submitted commit
-// prefix from RACE_COMMIT8; no secret is ever committed.
+// persisted in bot-state.json, so the tagged share stays at 100%
+// and the window fill count clears the 10-fill gate. The key is
+// read from CT_API_KEY and the submitted commit prefix from
+// RACE_COMMIT8 at run time; no secret is ever committed. A leg
+// the venue refuses is logged and skipped, never retried blind,
+// so one bad symbol cannot block the rest of the basket.
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -127,17 +134,31 @@ async function cmdStatus(state) {
 }
 
 async function cmdOpen(state) {
+  const acct = await account();
+  const equity = Number(acct.equity ?? acct.equity_usd ?? 0);
+  if (!(equity > 0)) {
+    // Never open blind: without a readable equity figure the
+    // sizing premise (a small fraction of the account) is void.
+    console.error('equity unreadable; refusing to open');
+    process.exit(1);
+  }
   const held = new Set((await positions()).map((p) => p.symbol));
   for (const leg of BASKET) {
     if (held.has(leg.symbol)) {
       console.log(`skip ${leg.symbol}: already held`);
       continue;
     }
-    await placeOrder(state, {
-      symbol: leg.symbol, asset_class: 'fx', side: 'buy',
-      type: 'market', time_in_force: 'gtc',
-      notional: leg.notional.toFixed(2),
-    });
+    try {
+      await placeOrder(state, {
+        symbol: leg.symbol, asset_class: 'fx', side: 'buy',
+        type: 'market', time_in_force: 'gtc',
+        notional: leg.notional.toFixed(2),
+      });
+    } catch (err) {
+      // One refused pair must not block the rest of the basket;
+      // the next scheduled run sees it unheld and tries again.
+      console.error(`open ${leg.symbol} refused: ${err.message}`);
+    }
   }
 }
 
@@ -145,36 +166,52 @@ async function cmdAdd(state) {
   const acct = await account();
   const equity = Number(acct.equity ?? acct.equity_usd ?? 100000);
   const pos = await positions();
-  const gross = pos.reduce((sum, p) => sum + Math.abs(Number(p.notional ?? p.value_usd ?? 0)), 0);
+  const gross = pos.reduce(
+    (sum, p) => sum + Math.abs(Number(p.notional ?? p.value_usd ?? 0)), 0);
   if (gross > equity * MAX_GROSS_FRACTION) {
-    console.log(`gross ${gross.toFixed(0)} over cap ${(equity * MAX_GROSS_FRACTION).toFixed(0)}; no adds`);
+    console.log(
+      `gross ${gross.toFixed(0)} over cap ` +
+      `${(equity * MAX_GROSS_FRACTION).toFixed(0)}; no adds`);
     return;
   }
   const held = new Set(pos.map((p) => p.symbol));
   for (const leg of BASKET) {
     if (!held.has(leg.symbol)) continue;
-    await placeOrder(state, {
-      symbol: leg.symbol, asset_class: 'fx', side: 'buy',
-      type: 'market', time_in_force: 'gtc',
-      notional: TOPUP_NOTIONAL.toFixed(2),
-    });
+    try {
+      await placeOrder(state, {
+        symbol: leg.symbol, asset_class: 'fx', side: 'buy',
+        type: 'market', time_in_force: 'gtc',
+        notional: TOPUP_NOTIONAL.toFixed(2),
+      });
+    } catch (err) {
+      console.error(`add ${leg.symbol} refused: ${err.message}`);
+    }
   }
 }
 
 async function cmdFlatten(state) {
   const pos = await positions();
+  let closed = 0;
   for (const p of pos) {
     const qty = Number(p.qty ?? 0);
     if (!qty) continue;
-    // Long positions sell their full qty; a short (qty < 0) buys back.
-    await placeOrder(state, {
-      symbol: p.symbol, asset_class: 'fx',
-      side: qty > 0 ? 'sell' : 'buy',
-      type: 'market', time_in_force: 'gtc',
-      qty: String(Math.abs(qty)),
-    });
+    try {
+      // Long positions sell their full qty; a short buys back.
+      await placeOrder(state, {
+        symbol: p.symbol, asset_class: 'fx',
+        side: qty > 0 ? 'sell' : 'buy',
+        type: 'market', time_in_force: 'gtc',
+        qty: String(Math.abs(qty)),
+      });
+      closed += 1;
+    } catch (err) {
+      // Keep flattening the rest; a stuck leg is reported, and
+      // the scheduler can run flatten again before the lock.
+      console.error(`flatten ${p.symbol} refused: ${err.message}`);
+    }
   }
   if (!pos.length) console.log('already flat');
+  else console.log(`flatten sent for ${closed} of ${pos.length} positions`);
 }
 
 const cmd = process.argv[2] || 'status';
